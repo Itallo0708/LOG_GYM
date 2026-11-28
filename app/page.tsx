@@ -1,8 +1,20 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { db, WorkoutSession, WorkoutSet, WorkoutType } from '@/lib/db';
-import { Check, Cloud, CloudOff, Dumbbell, ArrowLeft, Plus, RefreshCw, Play, Trash2, Trophy, House, History } from 'lucide-react';
+import {
+  createLocalId,
+  db,
+  normalizeWorkoutTemplate,
+  WorkoutExercise,
+  WorkoutSession,
+  WorkoutSet,
+  WorkoutType,
+} from '@/lib/db';
+import { Check, Cloud, CloudOff, Dumbbell, ArrowLeft, Plus, RefreshCw, Play, Trash2, Trophy, House, History, Pencil } from 'lucide-react';
+
+function getSetExerciseName(set: WorkoutSet): string {
+  return set.exerciseName ?? set.exercise ?? 'Exercício';
+}
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<'train' | 'history'>('train');
@@ -14,10 +26,14 @@ export default function Home() {
   const [activeSession, setActiveSession] = useState<WorkoutSession | null>(null);
   const [completionSessionId, setCompletionSessionId] = useState<string | null>(null);
   const [completedWorkoutType, setCompletedWorkoutType] = useState<WorkoutType | ''>('');
-  const [exerciseName, setExerciseName] = useState<string>('');
+  const [selectedExerciseId, setSelectedExerciseId] = useState<string>('');
   const [newExerciseInput, setNewExerciseInput] = useState<string>('');
-  const [definedExercises, setDefinedExercises] = useState<string[]>([]);
-  const [savedExerciseNames, setSavedExerciseNames] = useState<string[]>([]);
+  const [targetSetsInput, setTargetSetsInput] = useState('3');
+  const [targetRepsInput, setTargetRepsInput] = useState('8-12');
+  const [restSecondsInput, setRestSecondsInput] = useState('90');
+  const [editingExerciseId, setEditingExerciseId] = useState<string | null>(null);
+  const [definedExercises, setDefinedExercises] = useState<WorkoutExercise[]>([]);
+  const [savedExercises, setSavedExercises] = useState<WorkoutExercise[]>([]);
 
   // Inputs de série
   const [load, setLoad] = useState<string>('');
@@ -31,6 +47,7 @@ export default function Home() {
   // Status de conexão e sync
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const currentExercise = savedExercises.find((exercise) => exercise.id === selectedExerciseId);
 
   useEffect(() => {
     const handleStatus = () => setIsOnline(navigator.onLine);
@@ -48,7 +65,7 @@ export default function Home() {
     let isCurrent = true;
 
     const loadLastWorkoutSet = async () => {
-      if (!exerciseName || !selectedWorkout) {
+      if (!currentExercise || !selectedWorkout) {
         setLastWorkoutSet(null);
         return;
       }
@@ -62,7 +79,10 @@ export default function Home() {
           .filter((session) => session.id !== activeSession?.id)
           .sort((a, b) => b.date.localeCompare(a.date))
           .flatMap((session) => [...session.sets].reverse())
-          .find((set) => set.exerciseName === exerciseName) ?? null;
+          .find((set) =>
+            set.exerciseId === currentExercise.id ||
+            (!set.exerciseId && getSetExerciseName(set) === currentExercise.name)
+          ) ?? null;
 
         if (isCurrent) setLastWorkoutSet(previousSet);
       } catch (error) {
@@ -75,7 +95,7 @@ export default function Home() {
     return () => {
       isCurrent = false;
     };
-  }, [exerciseName, selectedWorkout, activeSession?.id]);
+  }, [currentExercise, selectedWorkout, activeSession?.id]);
 
   const handleTabChange = async (tab: 'train' | 'history') => {
     if (tab === 'history') {
@@ -127,79 +147,152 @@ export default function Home() {
   };
 
   // Abre a edição da lista de exercícios do tipo selecionado.
-  const handleDefineWorkout = () => {
-    setDefinedExercises([]);
+  const resetExerciseForm = () => {
     setNewExerciseInput('');
-    setStep(3);
+    setTargetSetsInput('3');
+    setTargetRepsInput('8-12');
+    setRestSecondsInput('90');
+    setEditingExerciseId(null);
+  };
+
+  const handleDefineWorkout = async () => {
+    if (!selectedWorkout) return;
+    try {
+      const storedTemplate = await db.templates.get(selectedWorkout);
+      if (storedTemplate) {
+        const { template, migrated } = normalizeWorkoutTemplate(storedTemplate, selectedWorkout);
+        setDefinedExercises(template.exercises);
+        if (migrated) await db.templates.put(template);
+      } else {
+        setDefinedExercises([]);
+      }
+      resetExerciseForm();
+      setStep(3);
+    } catch (error) {
+      console.error('Erro ao carregar a ficha para edição:', error);
+      alert('Não foi possível carregar a ficha deste treino.');
+    }
+  };
+
+  const handleEditExercise = (exercise: WorkoutExercise) => {
+    setEditingExerciseId(exercise.id);
+    setNewExerciseInput(exercise.name);
+    setTargetSetsInput(String(exercise.targetSets));
+    setTargetRepsInput(exercise.targetReps);
+    setRestSecondsInput(String(exercise.restSeconds));
   };
 
   const handleAddExercise = (e: React.FormEvent) => {
     e.preventDefault();
     const name = newExerciseInput.trim();
-    if (!name || definedExercises.some((exercise) => exercise.toLowerCase() === name.toLowerCase())) return;
-    setDefinedExercises((current) => [...current, name]);
-    setNewExerciseInput('');
+    const targetSets = Number(targetSetsInput);
+    const restSeconds = Number(restSecondsInput);
+    if (!name || !targetRepsInput.trim() || !Number.isInteger(targetSets) || targetSets < 1 ||
+        !Number.isInteger(restSeconds) || restSeconds < 0) {
+      alert('Informe um nome, uma meta de séries válida, repetições e descanso válido.');
+      return;
+    }
+
+    const duplicateName = definedExercises.some((exercise) =>
+      exercise.id !== editingExerciseId && exercise.name.toLowerCase() === name.toLowerCase()
+    );
+    if (duplicateName) {
+      alert('Já existe um exercício com esse nome na ficha.');
+      return;
+    }
+
+    const exercise: WorkoutExercise = {
+      id: editingExerciseId ?? createLocalId(),
+      name,
+      targetSets,
+      targetReps: targetRepsInput.trim(),
+      restSeconds,
+    };
+    setDefinedExercises((current) => editingExerciseId
+      ? current.map((item) => item.id === editingExerciseId ? exercise : item)
+      : [...current, exercise]
+    );
+    resetExerciseForm();
   };
 
   const handleSaveWorkoutDefinition = async () => {
     if (!selectedWorkout || definedExercises.length === 0) return;
-    await db.templates.put({
-      workoutType: selectedWorkout,
-      exerciseNames: definedExercises,
-    });
-    setSavedExerciseNames(definedExercises);
-    setStep(2);
+    try {
+      await db.templates.put({
+        workoutType: selectedWorkout,
+        exercises: definedExercises,
+      });
+      setSavedExercises(definedExercises);
+      if (!definedExercises.some((exercise) => exercise.id === selectedExerciseId)) {
+        setSelectedExerciseId(definedExercises[0].id);
+      }
+      setStep(2);
+    } catch (error) {
+      console.error('Erro ao salvar a ficha de treino:', error);
+      alert('Não foi possível salvar a ficha neste dispositivo.');
+    }
   };
 
   // Carrega a última definição do tipo selecionado e reabre sua sessão local em andamento.
   const handleTrain = async () => {
     if (!selectedWorkout) return;
-    const definition = await db.templates.get(selectedWorkout);
-    if (!definition || definition.exerciseNames.length === 0) {
-      alert(`Ainda não há exercícios definidos para ${selectedWorkout}. Use "Definir novo treino" primeiro.`);
-      return;
+    try {
+      const storedTemplate = await db.templates.get(selectedWorkout);
+      if (!storedTemplate) {
+        alert(`Ainda não há exercícios definidos para ${selectedWorkout}. Use "Definir novo treino" primeiro.`);
+        return;
+      }
+
+      const { template, migrated } = normalizeWorkoutTemplate(storedTemplate, selectedWorkout);
+      if (template.exercises.length === 0) {
+        alert(`Ainda não há exercícios definidos para ${selectedWorkout}. Use "Definir novo treino" primeiro.`);
+        return;
+      }
+      if (migrated) await db.templates.put(template);
+      setSavedExercises(template.exercises);
+      const currentSession = await db.transaction('rw', db.sessions, async () => {
+        const existingSession = await db.sessions
+          .where('[workoutType+status]')
+          .equals([selectedWorkout, 'in_progress'])
+          .first();
+        if (existingSession) return existingSession;
+
+        const newSession: WorkoutSession = {
+          id: createLocalId(),
+          workoutType: selectedWorkout,
+          date: new Date().toISOString(),
+          status: 'in_progress',
+          sets: [],
+        };
+        await db.sessions.add(newSession);
+        return newSession;
+      });
+      setActiveSession(currentSession);
+      const lastExerciseId = [...currentSession.sets].reverse().map((set) =>
+        template.exercises.find((exercise) =>
+          set.exerciseId === exercise.id ||
+          (!set.exerciseId && getSetExerciseName(set) === exercise.name)
+        )?.id
+      ).find((id) => id !== undefined);
+      setSelectedExerciseId(lastExerciseId ?? template.exercises[0].id);
+      setLoad('');
+      setReps('');
+      setStep(4);
+    } catch (error) {
+      console.error('Erro ao carregar ou iniciar sessão:', error);
+      alert('Não foi possível iniciar o treino neste dispositivo.');
     }
-
-    setSavedExerciseNames(definition.exerciseNames);
-    const currentSession = await db.transaction('rw', db.sessions, async () => {
-      const existingSession = await db.sessions
-        .where('[workoutType+status]')
-        .equals([selectedWorkout, 'in_progress'])
-        .first();
-      if (existingSession) return existingSession;
-
-      const newSession: WorkoutSession = {
-        id: typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        workoutType: selectedWorkout,
-        date: new Date().toISOString(),
-        status: 'in_progress',
-        sets: [],
-      };
-      await db.sessions.add(newSession);
-      return newSession;
-    });
-    setActiveSession(currentSession);
-    const lastExercise = [...currentSession.sets].reverse().find((set) =>
-      definition.exerciseNames.includes(set.exerciseName)
-    )?.exerciseName;
-    setExerciseName(lastExercise ?? definition.exerciseNames[0]);
-    setLoad('');
-    setReps('');
-    setStep(4);
   };
 
   // FASE 4 -> Salvar Série
   const handleSaveSet = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!activeSession || !load || !reps || !exerciseName) return;
+    if (!activeSession || !load || !reps || !currentExercise) return;
 
     const newSet: WorkoutSet = {
-      id: typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      exerciseName,
+      id: createLocalId(),
+      exerciseId: currentExercise.id,
+      exerciseName: currentExercise.name,
       load: parseFloat(load),
       reps: parseInt(reps, 10),
       date: new Date().toISOString(),
@@ -271,10 +364,14 @@ export default function Home() {
       setCompletedWorkoutType(completedSession.workoutType);
       setSelectedWorkout('');
       setActiveSession(null);
-      setExerciseName('');
+      setSelectedExerciseId('');
       setDefinedExercises([]);
-      setSavedExerciseNames([]);
+      setSavedExercises([]);
       setNewExerciseInput('');
+      setTargetSetsInput('3');
+      setTargetRepsInput('8-12');
+      setRestSecondsInput('90');
+      setEditingExerciseId(null);
       setLoad('');
       setReps('');
       setLastWorkoutSet(null);
@@ -293,10 +390,14 @@ export default function Home() {
     setCompletedWorkoutType('');
     setSelectedWorkout('');
     setActiveSession(null);
-    setExerciseName('');
+    setSelectedExerciseId('');
     setDefinedExercises([]);
-    setSavedExerciseNames([]);
+    setSavedExercises([]);
     setNewExerciseInput('');
+    setTargetSetsInput('3');
+    setTargetRepsInput('8-12');
+    setRestSecondsInput('90');
+    setEditingExerciseId(null);
     setLoad('');
     setReps('');
     setStep(1);
@@ -309,22 +410,36 @@ export default function Home() {
       if (!completedSession) {
         throw new Error('A sessão concluída não foi encontrada no IndexedDB.');
       }
-      const { completedAt: _completedAt, ...sessionWithoutCompletionDate } = completedSession;
       const resumedSession: WorkoutSession = {
-        ...sessionWithoutCompletionDate,
+        id: completedSession.id,
+        workoutType: completedSession.workoutType,
+        date: completedSession.date,
         status: 'in_progress',
+        sets: completedSession.sets,
       };
       await db.sessions.put(resumedSession);
 
-      const template = await db.templates.get(resumedSession.workoutType);
+      const storedTemplate = await db.templates.get(resumedSession.workoutType);
+      const normalizedTemplate = storedTemplate
+        ? normalizeWorkoutTemplate(storedTemplate, resumedSession.workoutType)
+        : null;
+      const template = normalizedTemplate?.template ?? {
+        workoutType: resumedSession.workoutType,
+        exercises: [],
+      };
+      if (normalizedTemplate?.migrated) await db.templates.put(template);
       setSelectedWorkout(resumedSession.workoutType);
-      setSavedExerciseNames(template?.exerciseNames ?? []);
+      setSavedExercises(template.exercises);
       setActiveSession(resumedSession);
-      setExerciseName(
-        [...resumedSession.sets].reverse().find((set) =>
-          template?.exerciseNames.includes(set.exerciseName)
-        )?.exerciseName ?? template?.exerciseNames[0] ?? ''
-      );
+      const lastExerciseId = [...resumedSession.sets].reverse().map((set) =>
+        template.exercises.find((exercise) =>
+          set.exerciseId === exercise.id ||
+          (!set.exerciseId && getSetExerciseName(set) === exercise.name)
+        )?.id
+      ).find((id) => id !== undefined);
+      setSelectedExerciseId(lastExerciseId ?? template.exercises[0]?.id ?? '');
+      setLoad('');
+      setReps('');
       setCompletionSessionId(null);
       setCompletedWorkoutType('');
       setHistorySessions((current) => current.filter((session) => session.id !== resumedSession.id));
@@ -335,24 +450,30 @@ export default function Home() {
     }
   };
 
-  const currentExerciseLogs = activeSession?.sets.filter((set) => set.exerciseName === exerciseName) ?? [];
+  const currentExerciseLogs = activeSession?.sets.filter((set) =>
+    currentExercise && (
+      set.exerciseId === currentExercise.id ||
+      (!set.exerciseId && getSetExerciseName(set) === currentExercise.name)
+    )
+  ) ?? [];
   const historyCards = historySessions.map((session) => {
     const date = new Date(session.date);
+    const exercises = session.sets.reduce((groups, set) => {
+      const exerciseName = getSetExerciseName(set);
+      const key = set.exerciseId ?? `name:${exerciseName}`;
+      const group = groups.get(key) ?? { name: exerciseName, sets: [] as WorkoutSet[] };
+      group.sets.push(set);
+      groups.set(key, group);
+      return groups;
+    }, new Map<string, { name: string; sets: WorkoutSet[] }>());
     return {
       sessionId: session.id,
       workoutType: `Treino ${session.workoutType}`,
       dateLabel: !Number.isNaN(date.getTime())
         ? new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short' }).format(date)
         : 'Data indisponível',
-      exerciseCount: new Set(session.sets.map((set) => set.exerciseName)).size,
-      exercises: Array.from(
-        session.sets.reduce((groups, set) => {
-          const group = groups.get(set.exerciseName) ?? [];
-          group.push(set);
-          groups.set(set.exerciseName, group);
-          return groups;
-        }, new Map<string, WorkoutSet[]>())
-      ),
+      exerciseCount: exercises.size,
+      exercises: Array.from(exercises.values()),
     };
   });
 
@@ -465,36 +586,102 @@ export default function Home() {
               <p className="text-sm text-zinc-400">Adicione todos os exercícios que fazem parte deste treino. A lista ficará salva neste dispositivo.</p>
 
               <form onSubmit={handleAddExercise} className="space-y-4">
-                <input
-                  type="text"
-                  placeholder="Ex: Supino Reto"
-                  className="w-full p-4 bg-zinc-800 border border-zinc-700 rounded-xl text-lg font-medium text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  value={newExerciseInput}
-                  onChange={(e) => setNewExerciseInput(e.target.value)}
-                  autoFocus
-                />
+                <label className="block space-y-2">
+                  <span className="text-sm font-medium text-zinc-300">Nome do exercício</span>
+                  <input
+                    type="text"
+                    placeholder="Ex: Supino Reto"
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-800 p-4 text-lg font-medium text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={newExerciseInput}
+                    onChange={(e) => setNewExerciseInput(e.target.value)}
+                    autoFocus
+                  />
+                </label>
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="space-y-2">
+                    <span className="text-sm font-medium text-zinc-300">Séries</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      inputMode="numeric"
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-800 p-3 text-lg text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      value={targetSetsInput}
+                      onChange={(e) => setTargetSetsInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-2">
+                    <span className="text-sm font-medium text-zinc-300">Repetições</span>
+                    <input
+                      type="text"
+                      placeholder="8-12"
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-800 p-3 text-lg text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      value={targetRepsInput}
+                      onChange={(e) => setTargetRepsInput(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-2">
+                    <span className="text-sm font-medium text-zinc-300">Descanso (s)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      inputMode="numeric"
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-800 p-3 text-lg text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      value={restSecondsInput}
+                      onChange={(e) => setRestSecondsInput(e.target.value)}
+                    />
+                  </label>
+                </div>
                 <button
                   type="submit"
-                  disabled={!newExerciseInput.trim()}
-                  className="w-full bg-blue-600 disabled:opacity-50 hover:bg-blue-500 p-4 rounded-xl font-bold text-lg text-white transition-colors shadow-lg"
+                  disabled={!newExerciseInput.trim() || !targetRepsInput.trim()}
+                  className="w-full rounded-xl bg-blue-600 p-4 text-lg font-bold text-white shadow-lg transition-colors hover:bg-blue-500 disabled:opacity-50"
                 >
-                  Adicionar à lista
+                  {editingExerciseId ? 'Salvar alterações' : 'Adicionar à lista'}
                 </button>
+                {editingExerciseId && (
+                  <button
+                    type="button"
+                    onClick={resetExerciseForm}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-800 p-3 font-semibold text-zinc-300 transition-colors hover:bg-zinc-700"
+                  >
+                    Cancelar edição
+                  </button>
+                )}
               </form>
 
               {definedExercises.length > 0 && (
                 <ol className="space-y-2">
                   {definedExercises.map((exercise, index) => (
-                    <li key={`${exercise}-${index}`} className="flex items-center justify-between rounded-xl border border-zinc-700 bg-zinc-800 p-3">
-                      <span className="text-sm font-medium text-zinc-100">{index + 1}. {exercise}</span>
-                      <button
-                        type="button"
-                        onClick={() => setDefinedExercises((current) => current.filter((_, itemIndex) => itemIndex !== index))}
-                        aria-label={`Remover ${exercise}`}
-                        className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-700 hover:text-rose-400"
-                      >
-                        <Trash2 size={18} />
-                      </button>
+                    <li key={exercise.id} className="flex items-center justify-between gap-2 rounded-xl border border-zinc-700 bg-zinc-800 p-3">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-zinc-100">{index + 1}. {exercise.name}</p>
+                        <p className="mt-1 text-xs text-zinc-400">
+                          Meta: {exercise.targetSets} x {exercise.targetReps} · Descanso: {exercise.restSeconds}s
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center">
+                        <button
+                          type="button"
+                          onClick={() => handleEditExercise(exercise)}
+                          aria-label={`Editar ${exercise.name}`}
+                          className="rounded-lg p-2 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-blue-400"
+                        >
+                          <Pencil size={18} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDefinedExercises((current) => current.filter((item) => item.id !== exercise.id));
+                            if (editingExerciseId === exercise.id) resetExerciseForm();
+                          }}
+                          aria-label={`Remover ${exercise.name}`}
+                          className="rounded-lg p-2 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-rose-400"
+                        >
+                          <Trash2 size={18} />
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ol>
@@ -518,13 +705,20 @@ export default function Home() {
             <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 shadow-xl space-y-6">
               
               <div className="flex justify-between items-center border-b border-zinc-800 pb-4">
-                <h2 className="text-2xl font-bold flex items-center gap-2 text-zinc-100">
-                  <Dumbbell className="text-blue-500" /> {exerciseName}
-                </h2>
+                <div>
+                  <h2 className="flex items-center gap-2 text-2xl font-bold text-zinc-100">
+                    <Dumbbell className="shrink-0 text-blue-500" /> {currentExercise?.name ?? 'Exercício'}
+                  </h2>
+                  {currentExercise && (
+                    <p className="mt-2 text-sm text-zinc-400">
+                      Meta: {currentExercise.targetSets} x {currentExercise.targetReps} · Descanso: {currentExercise.restSeconds}s
+                    </p>
+                  )}
+                </div>
                 <button
                   onClick={() => {
-                    setDefinedExercises(savedExerciseNames);
-                    setNewExerciseInput('');
+                    setDefinedExercises(savedExercises);
+                    resetExerciseForm();
                     setStep(3);
                   }}
                   className="text-xs bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-semibold px-3 py-2 rounded-lg border border-zinc-700 transition-colors flex items-center gap-1"
@@ -536,22 +730,22 @@ export default function Home() {
               <div className="space-y-2">
                 <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Exercícios do Treino {selectedWorkout}</p>
                 <div className="flex flex-wrap gap-2">
-                  {savedExerciseNames.map((exercise) => (
+                  {savedExercises.map((exercise) => (
                     <button
-                      key={exercise}
+                      key={exercise.id}
                       type="button"
                       onClick={() => {
-                        setExerciseName(exercise);
+                        setSelectedExerciseId(exercise.id);
                         setLoad('');
                         setReps('');
                       }}
                       className={`rounded-full border px-3 py-2 text-sm font-semibold transition-colors ${
-                        exerciseName === exercise
+                        selectedExerciseId === exercise.id
                           ? 'border-blue-500 bg-blue-600 text-white'
                           : 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
                       }`}
                     >
-                      {exercise}
+                      {exercise.name}
                     </button>
                   ))}
                 </div>
@@ -735,12 +929,12 @@ export default function Home() {
                     </div>
                     {expandedHistorySession === card.sessionId && (
                       <div className="space-y-3 border-t border-zinc-700/70 p-4">
-                        {card.exercises.map(([exerciseName, exerciseLogs]) => (
-                          <section key={exerciseName} className="rounded-lg border border-zinc-700 bg-zinc-900/70 p-3">
-                            <h4 className="font-semibold text-zinc-100">{exerciseName}</h4>
+                        {card.exercises.map(({ name, sets }) => (
+                          <section key={`${card.sessionId}-${sets[0]?.exerciseId ?? name}`} className="rounded-lg border border-zinc-700 bg-zinc-900/70 p-3">
+                            <h4 className="font-semibold text-zinc-100">{name}</h4>
                             <ul className="mt-2 space-y-2">
-                              {exerciseLogs.map((log, index) => (
-                                <li key={log.id ?? `${exerciseName}-${index}`} className="flex items-center justify-between text-sm">
+                              {sets.map((log, index) => (
+                                <li key={log.id ?? `${name}-${index}`} className="flex items-center justify-between text-sm">
                                   <span className="text-zinc-400">Série {index + 1}</span>
                                   <span className="font-medium text-zinc-200">{log.load} kg × {log.reps} reps</span>
                                 </li>
