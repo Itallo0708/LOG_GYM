@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { db, SetLog, WorkoutSession } from '@/lib/db';
+import { db, WorkoutSession, WorkoutSet, WorkoutType } from '@/lib/db';
 import { Check, Cloud, CloudOff, Dumbbell, ArrowLeft, Plus, RefreshCw, Play, Trash2, Trophy, House, History } from 'lucide-react';
 
 export default function Home() {
@@ -10,8 +10,10 @@ export default function Home() {
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
 
   // Dados da sessão e exercício
-  const [selectedWorkout, setSelectedWorkout] = useState<string>('');
-  const [sessionId, setSessionId] = useState<string>('');
+  const [selectedWorkout, setSelectedWorkout] = useState<WorkoutType | ''>('');
+  const [activeSession, setActiveSession] = useState<WorkoutSession | null>(null);
+  const [completionSessionId, setCompletionSessionId] = useState<string | null>(null);
+  const [completedWorkoutType, setCompletedWorkoutType] = useState<WorkoutType | ''>('');
   const [exerciseName, setExerciseName] = useState<string>('');
   const [newExerciseInput, setNewExerciseInput] = useState<string>('');
   const [definedExercises, setDefinedExercises] = useState<string[]>([]);
@@ -20,13 +22,11 @@ export default function Home() {
   // Inputs de série
   const [load, setLoad] = useState<string>('');
   const [reps, setReps] = useState<string>('');
-  const [logs, setLogs] = useState<SetLog[]>([]);
-  const [historyLogs, setHistoryLogs] = useState<SetLog[]>([]);
   const [historySessions, setHistorySessions] = useState<WorkoutSession[]>([]);
   const [expandedHistorySession, setExpandedHistorySession] = useState<string | null>(null);
   const [deleteArmedSession, setDeleteArmedSession] = useState<string | null>(null);
   const deleteConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [lastWorkoutSet, setLastWorkoutSet] = useState<SetLog | null>(null);
+  const [lastWorkoutSet, setLastWorkoutSet] = useState<WorkoutSet | null>(null);
 
   // Status de conexão e sync
   const [isOnline, setIsOnline] = useState<boolean>(true);
@@ -54,13 +54,15 @@ export default function Home() {
       }
 
       try {
-        const exerciseLogs = await db.setLogs
-          .where('exercise_name')
-          .equals(exerciseName)
+        const completedSessions = await db.sessions
+          .where('[workoutType+status]')
+          .equals([selectedWorkout, 'completed'])
           .toArray();
-        const previousSet = exerciseLogs
-          .filter((log) => log.workout_type === selectedWorkout && log.session_id !== sessionId)
-          .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0] ?? null;
+        const previousSet = completedSessions
+          .filter((session) => session.id !== activeSession?.id)
+          .sort((a, b) => b.date.localeCompare(a.date))
+          .flatMap((session) => [...session.sets].reverse())
+          .find((set) => set.exerciseName === exerciseName) ?? null;
 
         if (isCurrent) setLastWorkoutSet(previousSet);
       } catch (error) {
@@ -73,22 +75,16 @@ export default function Home() {
     return () => {
       isCurrent = false;
     };
-  }, [exerciseName, selectedWorkout, sessionId]);
-
-  // Carregar histórico de logs da sessão atual
-  const loadLogs = async (currentSessId: string) => {
-    if (!currentSessId) return;
-    const allLogs = await db.setLogs.where('session_id').equals(currentSessId).toArray();
-    setLogs(allLogs);
-  };
+  }, [exerciseName, selectedWorkout, activeSession?.id]);
 
   const handleTabChange = async (tab: 'train' | 'history') => {
     if (tab === 'history') {
       try {
-        const allLogs = await db.setLogs.toArray();
-        allLogs.sort((a, b) => (b.id ?? 0) - (a.id ?? 0));
-        setHistoryLogs(allLogs);
-        const sessions = await db.workoutSessions.toArray();
+        const sessions = await db.sessions
+          .where('status')
+          .equals('completed')
+          .toArray();
+        sessions.sort((a, b) => b.date.localeCompare(a.date));
         setHistorySessions(sessions);
       } catch (error) {
         console.error('Erro ao carregar histórico:', error);
@@ -115,13 +111,8 @@ export default function Home() {
     setDeleteArmedSession(null);
 
     try {
-      await db.transaction('rw', db.setLogs, db.workoutSessions, async () => {
-        await db.setLogs.where('session_id').equals(targetSessionId).delete();
-        await db.workoutSessions.delete(targetSessionId);
-      });
-      setHistoryLogs((current) => current.filter((log) => log.session_id !== targetSessionId));
+      await db.sessions.delete(targetSessionId);
       setHistorySessions((current) => current.filter((session) => session.id !== targetSessionId));
-      setLogs((current) => current.filter((log) => log.session_id !== targetSessionId));
       setExpandedHistorySession((current) => current === targetSessionId ? null : current);
     } catch (error) {
       console.error('Erro ao excluir sessão do histórico:', error);
@@ -130,7 +121,7 @@ export default function Home() {
   };
 
   // FASE 1 -> Seleção de Treino
-  const handleSelectWorkout = (workoutName: string) => {
+  const handleSelectWorkout = (workoutName: WorkoutType) => {
     setSelectedWorkout(workoutName);
     setStep(2);
   };
@@ -152,10 +143,9 @@ export default function Home() {
 
   const handleSaveWorkoutDefinition = async () => {
     if (!selectedWorkout || definedExercises.length === 0) return;
-    await db.workoutDefinitions.put({
-      workout_type: selectedWorkout,
-      exercise_names: definedExercises,
-      updated_at: new Date().toISOString(),
+    await db.templates.put({
+      workoutType: selectedWorkout,
+      exerciseNames: definedExercises,
     });
     setSavedExerciseNames(definedExercises);
     setStep(2);
@@ -164,64 +154,92 @@ export default function Home() {
   // Carrega a última definição do tipo selecionado e reabre sua sessão local em andamento.
   const handleTrain = async () => {
     if (!selectedWorkout) return;
-    const definition = await db.workoutDefinitions.get(selectedWorkout);
-    if (!definition || definition.exercise_names.length === 0) {
+    const definition = await db.templates.get(selectedWorkout);
+    if (!definition || definition.exerciseNames.length === 0) {
       alert(`Ainda não há exercícios definidos para ${selectedWorkout}. Use "Definir novo treino" primeiro.`);
       return;
     }
 
-    setSavedExerciseNames(definition.exercise_names);
-    const sessions = await db.workoutSessions.where('workout_type').equals(selectedWorkout).toArray();
-    const activeSession = sessions
-      .filter((session) => !session.finished_at)
-      .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
-    const currentSession = activeSession ?? {
-      id: `session_${Date.now()}`,
-      workout_type: selectedWorkout,
-      started_at: new Date().toISOString(),
-    };
+    setSavedExerciseNames(definition.exerciseNames);
+    const currentSession = await db.transaction('rw', db.sessions, async () => {
+      const existingSession = await db.sessions
+        .where('[workoutType+status]')
+        .equals([selectedWorkout, 'in_progress'])
+        .first();
+      if (existingSession) return existingSession;
 
-    if (!activeSession) await db.workoutSessions.put(currentSession);
-    setSessionId(currentSession.id);
-    const sessionLogs = await db.setLogs.where('session_id').equals(currentSession.id).toArray();
-    setLogs(sessionLogs);
-    const lastExercise = [...sessionLogs].reverse().find((log) =>
-      definition.exercise_names.includes(log.exercise_name)
-    )?.exercise_name;
-    setExerciseName(lastExercise ?? definition.exercise_names[0]);
+      const newSession: WorkoutSession = {
+        id: typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        workoutType: selectedWorkout,
+        date: new Date().toISOString(),
+        status: 'in_progress',
+        sets: [],
+      };
+      await db.sessions.add(newSession);
+      return newSession;
+    });
+    setActiveSession(currentSession);
+    const lastExercise = [...currentSession.sets].reverse().find((set) =>
+      definition.exerciseNames.includes(set.exerciseName)
+    )?.exerciseName;
+    setExerciseName(lastExercise ?? definition.exerciseNames[0]);
+    setLoad('');
+    setReps('');
     setStep(4);
   };
 
   // FASE 4 -> Salvar Série
   const handleSaveSet = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!load || !reps || !exerciseName) return;
+    if (!activeSession || !load || !reps || !exerciseName) return;
 
-    const currentSessId = sessionId || `session_${Date.now()}`;
-    if (!sessionId) setSessionId(currentSessId);
-
-    await db.setLogs.add({
-      session_id: currentSessId,
-      workout_type: selectedWorkout,
-      exercise_name: exerciseName,
+    const newSet: WorkoutSet = {
+      id: typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      exerciseName,
       load: parseFloat(load),
       reps: parseInt(reps, 10),
-    });
-
-    setLoad('');
-    setReps('');
-    await loadLogs(currentSessId);
-  };
-
-  const handleDeleteSet = async (log: SetLog) => {
-    if (log.id === undefined) {
-      alert('Não foi possível identificar esta série para exclusão.');
-      return;
-    }
+      date: new Date().toISOString(),
+    };
 
     try {
-      await db.setLogs.delete(log.id);
-      setLogs((currentLogs) => currentLogs.filter((currentLog) => currentLog.id !== log.id));
+      const updatedSession = await db.transaction('rw', db.sessions, async () => {
+        const storedSession = await db.sessions.get(activeSession.id);
+        if (!storedSession || storedSession.status !== 'in_progress') {
+          throw new Error('A sessão ativa não foi encontrada no IndexedDB.');
+        }
+        const nextSession = { ...storedSession, sets: [...storedSession.sets, newSet] };
+        await db.sessions.put(nextSession);
+        return nextSession;
+      });
+      setActiveSession(updatedSession);
+      setLoad('');
+      setReps('');
+    } catch (error) {
+      console.error('Erro ao salvar série localmente:', error);
+      alert('Não foi possível salvar a série neste dispositivo.');
+    }
+  };
+
+  const handleDeleteSet = async (targetSet: WorkoutSet) => {
+    if (!activeSession) return;
+    try {
+      const updatedSession = await db.transaction('rw', db.sessions, async () => {
+        const storedSession = await db.sessions.get(activeSession.id);
+        if (!storedSession || storedSession.status !== 'in_progress') {
+          throw new Error('A sessão ativa não foi encontrada no IndexedDB.');
+        }
+        const nextSession = {
+          ...storedSession,
+          sets: storedSession.sets.filter((set) => set.id !== targetSet.id),
+        };
+        await db.sessions.put(nextSession);
+        return nextSession;
+      });
+      setActiveSession(updatedSession);
     } catch (error) {
       console.error('Erro ao excluir série:', error);
       alert('Não foi possível excluir a série. Tente novamente.');
@@ -230,85 +248,113 @@ export default function Home() {
 
   // FASE FINAL -> Finalizar e Sincronizar com Supabase
   const handleFinalizeAndSync = async () => {
+    if (!activeSession || activeSession.sets.length === 0) {
+      alert('Registre ao menos uma série antes de finalizar o treino.');
+      return;
+    }
+
     setIsSyncing(true);
     try {
-      const currentSessId = sessionId;
-      const sessionLogs = currentSessId 
-        ? await db.setLogs.where('session_id').equals(currentSessId).toArray()
-        : await db.setLogs.toArray();
-
-      if (sessionLogs.length === 0) {
-        alert('Nenhuma série para sincronizar neste treino.');
-        setIsSyncing(false);
-        return;
+      const currentSession = await db.sessions.get(activeSession.id);
+      if (!currentSession || currentSession.status !== 'in_progress') {
+        throw new Error('A sessão ativa não foi encontrada no IndexedDB.');
       }
 
-      console.log('Sincronizando séries para o Supabase:', sessionLogs);
+      const completedSession: WorkoutSession = {
+        ...currentSession,
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      };
+      await db.sessions.put(completedSession);
 
-      // Aguarda a escolha do usuário antes de marcar a sessão como finalizada,
-      // permitindo retomar o treino em caso de toque acidental.
+      setCompletionSessionId(completedSession.id);
+      setCompletedWorkoutType(completedSession.workoutType);
+      setSelectedWorkout('');
+      setActiveSession(null);
+      setExerciseName('');
+      setDefinedExercises([]);
+      setSavedExerciseNames([]);
+      setNewExerciseInput('');
+      setLoad('');
+      setReps('');
+      setLastWorkoutSet(null);
+      setHistorySessions((current) => [completedSession, ...current.filter((session) => session.id !== completedSession.id)]);
       setStep(5);
     } catch (err) {
       console.error('Erro ao finalizar treino:', err);
-      alert('Não foi possível finalizar o treino.');
+      alert('Não foi possível salvar a sessão concluída neste dispositivo.');
     } finally {
       setIsSyncing(false);
     }
   };
 
-  const handleReturnToMenu = async () => {
-    if (sessionId) {
-      const session = await db.workoutSessions.get(sessionId);
-      if (session) {
-        await db.workoutSessions.put({ ...session, finished_at: new Date().toISOString() });
-      }
-    }
-
-      setStep(1);
-      setSelectedWorkout('');
-      setSessionId('');
-      setExerciseName('');
-      setLogs([]);
-      setLoad('');
-      setReps('');
+  const handleReturnToMenu = () => {
+    setCompletionSessionId(null);
+    setCompletedWorkoutType('');
+    setSelectedWorkout('');
+    setActiveSession(null);
+    setExerciseName('');
+    setDefinedExercises([]);
+    setSavedExerciseNames([]);
+    setNewExerciseInput('');
+    setLoad('');
+    setReps('');
+    setStep(1);
   };
 
-  const currentExerciseLogs = logs.filter((log) => log.exercise_name === exerciseName);
-  const sessionById = new Map(historySessions.map((session) => [session.id, session]));
-  const historyCards = Array.from(
-    historyLogs.reduce((groups, log) => {
-      const group = groups.get(log.session_id) ?? [];
-      group.push(log);
-      groups.set(log.session_id, group);
-      return groups;
-    }, new Map<string, SetLog[]>())
-  ).map(([sessionId, sessionLogs]) => {
-    const session = sessionById.get(sessionId);
-    const timestampFromId = /^session_(\d+)$/.exec(sessionId)?.[1];
-    const date = session?.started_at
-      ? new Date(session.started_at)
-      : timestampFromId
-        ? new Date(Number(timestampFromId))
-        : null;
+  const handleResumeCompletedWorkout = async () => {
+    if (!completionSessionId) return;
+    try {
+      const completedSession = await db.sessions.get(completionSessionId);
+      if (!completedSession) {
+        throw new Error('A sessão concluída não foi encontrada no IndexedDB.');
+      }
+      const { completedAt: _completedAt, ...sessionWithoutCompletionDate } = completedSession;
+      const resumedSession: WorkoutSession = {
+        ...sessionWithoutCompletionDate,
+        status: 'in_progress',
+      };
+      await db.sessions.put(resumedSession);
 
+      const template = await db.templates.get(resumedSession.workoutType);
+      setSelectedWorkout(resumedSession.workoutType);
+      setSavedExerciseNames(template?.exerciseNames ?? []);
+      setActiveSession(resumedSession);
+      setExerciseName(
+        [...resumedSession.sets].reverse().find((set) =>
+          template?.exerciseNames.includes(set.exerciseName)
+        )?.exerciseName ?? template?.exerciseNames[0] ?? ''
+      );
+      setCompletionSessionId(null);
+      setCompletedWorkoutType('');
+      setHistorySessions((current) => current.filter((session) => session.id !== resumedSession.id));
+      setStep(4);
+    } catch (error) {
+      console.error('Erro ao reabrir treino concluído:', error);
+      alert('Não foi possível voltar a este treino.');
+    }
+  };
+
+  const currentExerciseLogs = activeSession?.sets.filter((set) => set.exerciseName === exerciseName) ?? [];
+  const historyCards = historySessions.map((session) => {
+    const date = new Date(session.date);
     return {
-      sessionId,
-      workoutType: session?.workout_type ?? sessionLogs.find((log) => log.workout_type)?.workout_type ?? 'Treino',
-      dateLabel: date && !Number.isNaN(date.getTime())
+      sessionId: session.id,
+      workoutType: `Treino ${session.workoutType}`,
+      dateLabel: !Number.isNaN(date.getTime())
         ? new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short' }).format(date)
         : 'Data indisponível',
-      exerciseCount: new Set(sessionLogs.map((log) => log.exercise_name)).size,
+      exerciseCount: new Set(session.sets.map((set) => set.exerciseName)).size,
       exercises: Array.from(
-        sessionLogs.reduce((groups, log) => {
-          const group = groups.get(log.exercise_name) ?? [];
-          group.push(log);
-          groups.set(log.exercise_name, group);
+        session.sets.reduce((groups, set) => {
+          const group = groups.get(set.exerciseName) ?? [];
+          group.push(set);
+          groups.set(set.exerciseName, group);
           return groups;
-        }, new Map<string, SetLog[]>())
+        }, new Map<string, WorkoutSet[]>())
       ),
-      sortDate: date?.getTime() ?? 0,
     };
-  }).sort((a, b) => b.sortDate - a.sortDate);
+  });
 
   return (
     <div className="flex flex-col h-full min-h-screen bg-zinc-950 text-zinc-100">
@@ -325,7 +371,9 @@ export default function Home() {
             </button>
           )}
           <h1 className="text-xl font-bold tracking-tight">
-            LOG GYM {selectedWorkout && <span className="text-blue-500 font-medium"> • {selectedWorkout}</span>}
+            LOG GYM {(selectedWorkout || (step === 5 ? completedWorkoutType : '')) && (
+              <span className="text-blue-500 font-medium"> • Treino {selectedWorkout || completedWorkoutType}</span>
+            )}
           </h1>
         </div>
 
@@ -360,7 +408,7 @@ export default function Home() {
             </div>
 
             <div className="space-y-4">
-              {['Treino A', 'Treino B', 'Treino C'].map((workout) => (
+              {(['A', 'B', 'C'] as const).map((workout) => (
                 <button
                   key={workout}
                   onClick={() => handleSelectWorkout(workout)}
@@ -368,7 +416,7 @@ export default function Home() {
                 >
                   <div>
                     <span className="text-2xl font-bold block text-zinc-100 group-hover:text-blue-400 transition-colors">
-                      {workout}
+                      Treino {workout}
                     </span>
                     <span className="text-xs text-zinc-500">Registrar sessão em andamento</span>
                   </div>
@@ -383,7 +431,7 @@ export default function Home() {
         {step === 2 && (
           <div className="space-y-6 pt-4">
             <div className="text-center space-y-2">
-              <h2 className="text-2xl font-bold text-blue-400">{selectedWorkout}</h2>
+              <h2 className="text-2xl font-bold text-blue-400">Treino {selectedWorkout}</h2>
               <p className="text-sm text-zinc-400">Defina os exercícios do treino ou comece a treinar com a última lista salva.</p>
             </div>
 
@@ -412,7 +460,7 @@ export default function Home() {
           <div className="space-y-6 pt-4">
             <div className="bg-zinc-900 border border-zinc-800 p-6 rounded-2xl shadow-xl space-y-4">
               <h2 className="text-xl font-bold flex items-center gap-2 text-zinc-100">
-                <Dumbbell className="text-blue-500" /> Definir {selectedWorkout}
+                <Dumbbell className="text-blue-500" /> Definir Treino {selectedWorkout}
               </h2>
               <p className="text-sm text-zinc-400">Adicione todos os exercícios que fazem parte deste treino. A lista ficará salva neste dispositivo.</p>
 
@@ -486,7 +534,7 @@ export default function Home() {
               </div>
 
               <div className="space-y-2">
-                <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Exercícios do {selectedWorkout}</p>
+                <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Exercícios do Treino {selectedWorkout}</p>
                 <div className="flex flex-wrap gap-2">
                   {savedExerciseNames.map((exercise) => (
                     <button
@@ -610,7 +658,7 @@ export default function Home() {
               <p className="text-sm font-bold uppercase tracking-[0.2em] text-emerald-400">Treino concluído</p>
               <h2 className="text-3xl font-extrabold">Parabéns!</h2>
               <p className="text-zinc-400">
-                Você concluiu o {selectedWorkout}. Excelente trabalho hoje!
+                Você concluiu o Treino {completedWorkoutType}. Excelente trabalho hoje!
               </p>
             </div>
 
@@ -625,7 +673,7 @@ export default function Home() {
               </button>
               <button
                 type="button"
-                onClick={() => setStep(4)}
+                onClick={() => void handleResumeCompletedWorkout()}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 p-4 font-semibold text-zinc-200 transition-colors hover:bg-zinc-700"
               >
                 <Dumbbell size={19} />
